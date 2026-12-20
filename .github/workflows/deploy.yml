@@ -10,10 +10,14 @@ permissions:
 jobs:
   # Deploys only when the Cloudflare credentials exist, so forks, Dependabot PRs and
   # fresh copies of the template skip cleanly instead of failing.
+  # This job never checks out the repo. It also reads the public NEXT_PUBLIC_* variables from the
+  # matching GitHub environment, so the pull request build can use them without joining that environment.
   config:
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'pull_request' && 'preview' || 'production' }}
     outputs:
       enabled: ${{ steps.check.outputs.enabled }}
+      public_vars: ${{ steps.vars.outputs.public_vars }}
     steps:
       - id: check
         env:
@@ -26,30 +30,11 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::notice title=deploy skipped::Set repo secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to enable deploys."
           fi
-
-  deploy:
-    needs: config
-    if: needs.config.outputs.enabled == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # NEXT_PUBLIC_* values are inlined at build time, so each target gets its own build
-    # with variables from the matching GitHub environment.
-    environment: ${{ github.event_name == 'pull_request' && 'preview' || 'production' }}
-    permissions: { contents: read, deployments: write }
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-    steps:
-      - uses: actions/checkout@v7
-      # pnpm version comes from the packageManager field in package.json.
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with: { node-version: 22, cache: pnpm }
-      - run: pnpm install --frozen-lockfile
-      - name: Export NEXT_PUBLIC_* variables for the build
+      - id: vars
+        name: Collect NEXT_PUBLIC_* variables for the build
+        if: steps.check.outputs.enabled == 'true'
         env:
           VARS_JSON: ${{ toJSON(vars) }}
-          IS_PREVIEW: ${{ github.event_name == 'pull_request' }}
         run: |
           if ! printf '%s' "$VARS_JSON" | jq -e '.NEXT_PUBLIC_APP_URL // "" | length > 0' > /dev/null; then
             echo "::error::Set variable NEXT_PUBLIC_APP_URL in the GitHub environment for this deploy."
@@ -60,12 +45,100 @@ jobs:
             echo "::error::NEXT_PUBLIC_* variables must be single-line."
             exit 1
           fi
-          printf '%s' "$VARS_JSON" | jq -r 'to_entries[] | select((.key | startswith("NEXT_PUBLIC_")) and .value != "") | "\(.key)=\(.value)"' >> "$GITHUB_ENV"
-          echo "NEXT_PUBLIC_IS_PREVIEW=$IS_PREVIEW" >> "$GITHUB_ENV"
+          echo "public_vars=$(printf '%s' "$VARS_JSON" | jq -c 'with_entries(select((.key | startswith("NEXT_PUBLIC_")) and .value != ""))')" >> "$GITHUB_OUTPUT"
+
+  # Production. Only code already on main gets here.
+  deploy:
+    needs: config
+    if: needs.config.outputs.enabled == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions: { contents: read, deployments: write }
+    steps:
+      - uses: actions/checkout@v7
+      # pnpm version comes from the packageManager field in package.json.
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - name: Export NEXT_PUBLIC_* variables for the build
+        env:
+          PUBLIC_VARS: ${{ needs.config.outputs.public_vars }}
+        run: |
+          printf '%s' "$PUBLIC_VARS" | jq -r 'to_entries[] | "\(.key)=\(.value)"' >> "$GITHUB_ENV"
+          echo "NEXT_PUBLIC_IS_PREVIEW=false" >> "$GITHUB_ENV"
       - run: pnpm build:worker
-      - name: Deploy to preview
-        if: github.event_name == 'pull_request'
-        run: pnpm wrangler deploy --env preview
       - name: Deploy to production
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: pnpm wrangler deploy --env production
+
+  # Pull requests run in two jobs. `check` runs the pull request's own code and has NO secrets.
+  # `preview` has the Cloudflare key and never runs pull request code: it uploads the finished bundle with
+  # the wrangler.toml from main. Never merge the two, and never add a secret or an environment to `check`
+  # (pinned by tests/unit/deploy-isolation.test.ts).
+  check:
+    needs: config
+    if: needs.config.outputs.enabled == 'true' && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: { group: "deploy-check-${{ github.event.number }}", cancel-in-progress: true }
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - name: Export NEXT_PUBLIC_* variables for the build
+        env:
+          PUBLIC_VARS: ${{ needs.config.outputs.public_vars }}
+        run: |
+          printf '%s' "$PUBLIC_VARS" | jq -r 'to_entries[] | "\(.key)=\(.value)"' >> "$GITHUB_ENV"
+          echo "NEXT_PUBLIC_IS_PREVIEW=true" >> "$GITHUB_ENV"
+      - run: pnpm build:worker
+      - name: Bundle the worker (nothing is published here)
+        env:
+          OPEN_NEXT_DEPLOY: "true" # stops wrangler from handing over to `opennextjs-cloudflare deploy`
+        run: |
+          pnpm wrangler deploy --env preview --dry-run --outdir "$RUNNER_TEMP/bundle/worker"
+          rm -f "$RUNNER_TEMP"/bundle/worker/*.map "$RUNNER_TEMP/bundle/worker/README.md"
+          cp -R .open-next/assets "$RUNNER_TEMP/bundle/assets"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: preview-bundle
+          path: ${{ runner.temp }}/bundle
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  preview:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: preview
+    permissions: { contents: read, deployments: write }
+    concurrency: { group: "deploy-preview-${{ github.event.number }}", cancel-in-progress: true }
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main, path: trusted, persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with:
+          name: preview-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: Lay out the deploy folder (script and config from main)
+        run: |
+          [ -f trusted/scripts/stage-preview.sh ] || { echo "guard not on main yet"; exit 1; }
+          bash trusted/scripts/stage-preview.sh "$RUNNER_TEMP/bundle" trusted/wrangler.toml "$RUNNER_TEMP/deploy"
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - name: Deploy to preview
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        # --no-bundle uploads the file as it is. The folder holds no project, so wrangler finds nothing to run.
+        run: |
+          cd "$RUNNER_TEMP/deploy"
+          npx --yes wrangler@4.141.0 deploy worker/worker.js --config wrangler.toml --env preview --no-bundle
